@@ -4,7 +4,7 @@ Requirement: Android 10 or later.
 
 This app capture system audio and runs server in the local network for streaming.
 
-![img1](images/app.png)
+<img src="images/app.png" height="450" alt="img1">
 
 You should be connected to wifi network or create wifi access point so other devices can connect to the server.
 
