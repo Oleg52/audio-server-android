@@ -1,5 +1,6 @@
 package com.local.audio_server;
 
+import android.os.Process;
 import android.util.Log;
 
 import java.io.IOException;
@@ -15,8 +16,10 @@ public final class AudioServer {
     }
 
     public static final AudioServer Instance = new AudioServer();
-    private final Buffer[] buffers = new Buffer[Config.CACHE_BUFFERS];
-    private int currentBufferIndex;
+    private final Buffer[] buffers = new Buffer[Config.getCacheBuffersSize()];
+    private volatile int currentBufferIndex;
+    private volatile boolean isRunning;
+    private volatile boolean isReady;
     private ServerSocket serverSocket;
     private Thread serverThread;
 
@@ -36,6 +39,10 @@ public final class AudioServer {
         nextBuffer.count = count;
 
         currentBufferIndex = nextBufferIndex;
+
+        if (!isReady) {
+            isReady = nextBufferIndex == Config.getPreCacheBufferOffset();
+        }
     }
 
     public void start() {
@@ -50,8 +57,8 @@ public final class AudioServer {
                 try {
                     Socket socket = serverSocket.accept();
 
-                    socket.setTcpNoDelay(true);
                     socket.setSendBufferSize(128 * 1024);
+                    // socket.setSoTimeout(2000);
 
                     handleClient(socket);
                 } catch (Exception e) {
@@ -68,11 +75,13 @@ public final class AudioServer {
             }
         });
 
+        isRunning = true;
         serverThread.start();
     }
 
     public void stop() {
         if (serverSocket != null) {
+            isRunning = false;
             serverThread.interrupt();
             serverThread = null;
 
@@ -87,6 +96,8 @@ public final class AudioServer {
 
     private void handleClient(Socket socket) {
         new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+
             try (socket) {
                 var outputStream = socket.getOutputStream();
                 var headers =
@@ -99,36 +110,76 @@ public final class AudioServer {
 
                 outputStream.write(headers.getBytes(StandardCharsets.US_ASCII));
 
-                var currentIndex = currentBufferIndex;
-                while (!socket.isClosed()) {
+                while (isRunning && !isReady) {
+                    Thread.sleep(50);
+                }
+
+                var estimatedSleepMs = (long) Config.PCM_BUFFER_DURATION_MS;
+                var estimatedSleepNanos = (int) ((Config.PCM_BUFFER_DURATION_MS - (int) Config.PCM_BUFFER_DURATION_MS) * 1000000);
+                long accumulatedDelayMs = 0;
+
+                var currentIndex = Config.calculatePreCacheBufferIndex(currentBufferIndex);
+                while (isRunning) {
                     var buffer = buffers[currentIndex];
-                    var offset = 0;
-                    // lcg jukebox works better with small chunks rather than with one big
-                    while (offset < buffer.count) {
-                        var size = Math.min(256, buffer.count - offset);
+                    outputStream.write(buffer.value, 0, buffer.count);
+                    outputStream.flush();
 
-                        outputStream.write(buffer.value, offset, size);
-                        outputStream.flush();
-
-                        offset += size;
-                        Thread.sleep(10);
+                    var sleepTimeMs = estimatedSleepMs - accumulatedDelayMs;
+                    if (sleepTimeMs > 0) {
+                        sleepTimeMs = getAdjustedSleepTime(currentIndex, sleepTimeMs);
+                        Thread.sleep(sleepTimeMs, estimatedSleepNanos);
+                        accumulatedDelayMs = 0;
+                    } else {
+                        accumulatedDelayMs = -sleepTimeMs;
                     }
 
-                    var nextIndex = currentBufferIndex;
-                    while (currentIndex == nextIndex) {
+                    var shouldEndBurst = accumulatedDelayMs > 0 && currentBufferIndex == currentIndex;
+                    if (shouldEndBurst) {
+                        accumulatedDelayMs = 0;
+                    }
+
+                    long waitStartTime = System.currentTimeMillis();
+                    while (isRunning && currentBufferIndex == currentIndex) {
                         Thread.sleep(5);
-                        nextIndex = currentBufferIndex;
                     }
 
-                    currentIndex = nextIndex;
+                    accumulatedDelayMs += System.currentTimeMillis() - waitStartTime;
+
+                    // prevent many short sleeps in while loop
+                    if (shouldEndBurst && accumulatedDelayMs > estimatedSleepMs / 2) {
+                        accumulatedDelayMs = Math.max(0, estimatedSleepMs - accumulatedDelayMs);
+                    }
+
+                    currentIndex = (currentIndex == buffers.length - 1)
+                            ? 0
+                            : currentIndex + 1;
                 }
             } catch (Exception e) {
+                Log.e("SERVER", "Exception in handleClient: " + e.getMessage());
                 try {
                     socket.close();
                 } catch (Exception ignored) {
                 }
             }
-
         }).start();
+    }
+
+    private long getAdjustedSleepTime(int currentIndex, long sleepTimeMs) {
+        var liveIndex = currentBufferIndex;
+        var distance = liveIndex >= currentIndex
+                ? liveIndex - currentIndex
+                : buffers.length + liveIndex - currentIndex;
+
+        // if we are slowing down
+        if (distance > Config.getPreCacheBufferOffset()) {
+            return (long) (sleepTimeMs / (1.2));
+        }
+
+        // if we are starting to run too fast
+        if ((float) distance / Config.getPreCacheBufferOffset() <= 0.8) {
+            return (long) (sleepTimeMs * 1.2);
+        }
+
+        return sleepTimeMs;
     }
 }

@@ -1,17 +1,22 @@
 package com.local.audio_server;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -24,7 +29,9 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.naman14.androidlame.AndroidLame;
 import com.naman14.androidlame.LameBuilder;
@@ -32,11 +39,13 @@ import com.naman14.androidlame.LameBuilder;
 public class MainActivity extends AppCompatActivity {
 
     private MediaProjectionManager projectionManager;
+    WifiManager.WifiLock wifiLock;
     private AudioRecord audioRecord;
     private Intent notificationIntent;
     private Intent captureIntent;
     private Thread captureThread;
     private boolean isRunning;
+    private float originalBrightness;
 
     private final AndroidLame androidLame = new LameBuilder()
             .setInSampleRate(Config.IN_SAMPLE_RATE)
@@ -120,10 +129,10 @@ public class MainActivity extends AppCompatActivity {
         });
 
         var dimScreenButton = findViewById(R.id.dimScreenBtn);
-        dimScreenButton.setOnClickListener(v -> {
-            Intent intent = new Intent(this, BlackScreenActivity.class);
-            startActivity(intent);
-        });
+        dimScreenButton.setOnClickListener(v -> toggleDimView(true));
+
+        var dimView = findViewById(R.id.dimView);
+        dimView.setOnClickListener(v -> toggleDimView(false));
     }
 
     private void setupAudioCapture() {
@@ -202,6 +211,12 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifiLock == null) {
+            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "AudioServer:WifiLock");
+        }
+
+        wifiLock.acquire();
         Toast.makeText(MainActivity.this, "Started", Toast.LENGTH_SHORT).show();
         displayServerAddress();
     }
@@ -244,6 +259,10 @@ public class MainActivity extends AppCompatActivity {
             audioRecord = null;
         }
 
+        if (wifiLock != null && wifiLock.isHeld()) {
+            wifiLock.release();
+        }
+
         if (captureIntent != null) {
             stopService(captureIntent);
         }
@@ -253,5 +272,36 @@ public class MainActivity extends AppCompatActivity {
         }
 
         setStatusText("Status: Stopped");
+    }
+
+    private void toggleDimView(boolean enable) {
+        var window = getWindow();
+        var layoutParams = window.getAttributes();
+        var controller = WindowCompat.getInsetsController(window, window.getDecorView());
+        WindowCompat.setDecorFitsSystemWindows(window, !enable);
+
+        if (!enable) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            controller.show(WindowInsetsCompat.Type.systemBars());
+            controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_TOUCH);
+
+            layoutParams.screenBrightness = originalBrightness;
+            window.setAttributes(layoutParams);
+
+            findViewById(R.id.main).setBackgroundColor(Color.WHITE);
+            findViewById(R.id.dimView).setVisibility(View.INVISIBLE);
+            return;
+        }
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        controller.hide(WindowInsetsCompat.Type.systemBars());
+        controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+
+        originalBrightness = layoutParams.screenBrightness;
+        layoutParams.screenBrightness = 0.01f;
+        window.setAttributes(layoutParams);
+
+        findViewById(R.id.dimView).setVisibility(View.VISIBLE);
+        findViewById(R.id.main).setBackgroundColor(Color.BLACK);
     }
 }
